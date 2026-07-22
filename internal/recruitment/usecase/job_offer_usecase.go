@@ -48,6 +48,24 @@ func (u *jobOfferUseCase) CreateJobOffer(ctx context.Context, userID primitive.O
 		return errors.New("action non autorisée : permissions insuffisantes pour publier une offre")
 	}
 
+	// Validation des limites de l'espace de travail (Workspace limits)
+	ws, err := u.companyUseCase.GetWorkspace(ctx, offer.CompanyID)
+	if err != nil {
+		return err
+	}
+
+	if ws != nil {
+		if ws.PYWLimit > 0 && ws.PYWCount >= ws.PYWLimit {
+			return errors.New("la limite d'offres d'emploi publiables pour cet espace de travail a été atteinte")
+		}
+		// Incrémenter le compteur d'offres (PYWCount)
+		ws.PYWCount++
+		err = u.companyUseCase.UpdateWorkspace(ctx, ws)
+		if err != nil {
+			return err
+		}
+	}
+
 	offer.IsActive = true
 	offer.PostedDate = time.Now().UTC()
 	offer.UpdatedAt = time.Now().UTC()

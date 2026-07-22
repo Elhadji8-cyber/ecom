@@ -9,6 +9,7 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 )
 
 type CompanyRepository interface {
@@ -20,8 +21,11 @@ type CompanyRepository interface {
 	GetCompanyByID(ctx context.Context, id string) (models.Company, error)
 	GetCompanyByOwner(ctx context.Context, ownerID string) (models.Company, error)
 	AddMember(ctx context.Context, companyID string, memberID string) error
+	AddCompanyMember(ctx context.Context, companyID primitive.ObjectID, member *models.CompanyMember) error
 	RemoveMember(ctx context.Context, companyID string, memberID string) error
 	ListCompanyMember(ctx context.Context, companyID string) ([]models.User, error)
+	GetWorkspace(ctx context.Context, companyID primitive.ObjectID) (*models.CompanyWorkspace, error)
+	UpdateWorkspace(ctx context.Context, ws *models.CompanyWorkspace) error
 }
 
 type companyRepository struct {
@@ -174,7 +178,6 @@ func (cmpr *companyRepository) GetCompanyByOwner(ctx context.Context, ownerID st
 }
 
 func (cmpr *companyRepository) AddMember(ctx context.Context, companyID string, memberID string) error {
-	coll := cmpr.db.Collection(cmpr.collection)
 	objID, err := primitive.ObjectIDFromHex(companyID)
 	if err != nil {
 		return fmt.Errorf("ID est invalide %w", err)
@@ -183,25 +186,34 @@ func (cmpr *companyRepository) AddMember(ctx context.Context, companyID string, 
 	if err != nil {
 		return fmt.Errorf("ID est invalide %w", err)
 	}
+
+	member := models.CompanyMember{
+		UserID:    memberObjID,
+		CompanyID: objID,
+		IsActive:  true,
+		AddedAt:   time.Now().UTC(),
+	}
+
+	return cmpr.AddCompanyMember(ctx, objID, &member)
+}
+
+func (cmpr *companyRepository) AddCompanyMember(ctx context.Context, companyID primitive.ObjectID, member *models.CompanyMember) error {
+	coll := cmpr.db.Collection(cmpr.collection)
 	filter := bson.M{
-		"_id":        objID,
+		"_id":        companyID,
 		"is_deleted": bson.M{"$ne": true},
 	}
 	update := bson.M{
 		"$push": bson.M{
-			"members": bson.M{
-				"user_id":   memberObjID,
-				"is_active": true,
-				"added_at":  time.Now().UTC(),
-			},
+			"members": member,
 		},
 	}
 	result, err := coll.UpdateOne(ctx, filter, update)
 	if err != nil {
-		return fmt.Errorf("erreur lors de l'ajout du membre (company_id: %s): %w", companyID, err)
+		return fmt.Errorf("erreur lors de l'ajout du membre (company_id: %s): %w", companyID.Hex(), err)
 	}
 	if result.MatchedCount == 0 {
-		return fmt.Errorf("entreprise non trouvée (company_id: %s)", companyID)
+		return fmt.Errorf("entreprise non trouvée (company_id: %s)", companyID.Hex())
 	}
 	return nil
 }
@@ -274,4 +286,25 @@ func (cmpr *companyRepository) ListCompanyMember(ctx context.Context, companyID 
 		return nil, fmt.Errorf("erreur lors du décodage des membres (company_id: %s): %w", companyID, err)
 	}
 	return users, nil
+}
+
+func (cmpr *companyRepository) GetWorkspace(ctx context.Context, companyID primitive.ObjectID) (*models.CompanyWorkspace, error) {
+	coll := cmpr.db.Collection("company_workspaces")
+	var ws models.CompanyWorkspace
+	err := coll.FindOne(ctx, bson.M{"company_id": companyID}).Decode(&ws)
+	if err != nil {
+		if err == mongo.ErrNoDocuments {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &ws, nil
+}
+
+func (cmpr *companyRepository) UpdateWorkspace(ctx context.Context, ws *models.CompanyWorkspace) error {
+	coll := cmpr.db.Collection("company_workspaces")
+	filter := bson.M{"company_id": ws.CompanyID}
+	update := bson.M{"$set": ws}
+	_, err := coll.UpdateOne(ctx, filter, update, options.Update().SetUpsert(true))
+	return err
 }

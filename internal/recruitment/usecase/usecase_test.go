@@ -13,7 +13,8 @@ import (
 
 // --- MOCK COMPANY REPOSITORY ---
 type mockCompanyRepository struct {
-	companies map[primitive.ObjectID]*models.Company
+	companies  map[primitive.ObjectID]*models.Company
+	workspaces map[primitive.ObjectID]*models.CompanyWorkspace
 }
 
 func (m *mockCompanyRepository) ListByUserID(ctx context.Context, userID primitive.ObjectID) ([]models.Company, error) {
@@ -46,11 +47,30 @@ func (m *mockCompanyRepository) GetCompanyByOwner(ctx context.Context, ownerID s
 func (m *mockCompanyRepository) AddMember(ctx context.Context, companyID string, memberID string) error {
 	return nil
 }
+func (m *mockCompanyRepository) AddCompanyMember(ctx context.Context, companyID primitive.ObjectID, member *models.CompanyMember) error {
+	comp, ok := m.companies[companyID]
+	if !ok {
+		return errors.New("not found")
+	}
+	comp.Members = append(comp.Members, *member)
+	return nil
+}
 func (m *mockCompanyRepository) RemoveMember(ctx context.Context, companyID string, memberID string) error {
 	return nil
 }
 func (m *mockCompanyRepository) ListCompanyMember(ctx context.Context, companyID string) ([]models.User, error) {
 	return nil, nil
+}
+func (m *mockCompanyRepository) GetWorkspace(ctx context.Context, companyID primitive.ObjectID) (*models.CompanyWorkspace, error) {
+	ws, ok := m.workspaces[companyID]
+	if !ok {
+		return nil, nil
+	}
+	return ws, nil
+}
+func (m *mockCompanyRepository) UpdateWorkspace(ctx context.Context, ws *models.CompanyWorkspace) error {
+	m.workspaces[ws.CompanyID] = ws
+	return nil
 }
 
 // --- MOCK JOB OFFER REPOSITORY ---
@@ -157,7 +177,8 @@ func TestRecruitmentSystem(t *testing.T) {
 	unauthorizedUserID := primitive.NewObjectID()
 
 	compRepo := &mockCompanyRepository{
-		companies: make(map[primitive.ObjectID]*models.Company),
+		companies:  make(map[primitive.ObjectID]*models.Company),
+		workspaces: make(map[primitive.ObjectID]*models.CompanyWorkspace),
 	}
 	jobRepo := &mockJobOfferRepository{
 		offers: make(map[primitive.ObjectID]*models.JobOffer),
@@ -173,11 +194,12 @@ func TestRecruitmentSystem(t *testing.T) {
 		OwnerID:     ownerID,
 		Members: []models.CompanyMember{
 			{
-				UserID:       memberID,
-				CompanyID:    companyID,
-				IsActive:     true,
-				CanPostPYW:   true, // Permission de publier
-				CanManagePYW: true, // Permission de gérer
+				UserID:            memberID,
+				CompanyID:         companyID,
+				IsActive:          true,
+				CanPostPYW:        true, // Permission de publier
+				CanManagePYW:      true, // Permission de gérer
+				CanInviteMembers:  true, // Permission d'inviter des membres
 			},
 			{
 				UserID:     unauthorizedUserID,
@@ -285,5 +307,97 @@ func TestRecruitmentSystem(t *testing.T) {
 	}
 	if updatedApp.RecruiterNote != "Excellent profil, entretien concluant !" {
 		t.Fatalf("La note du recruteur n'a pas été mise à jour correctement")
+	}
+}
+
+func TestWorkspaceLimits(t *testing.T) {
+	ctx := context.Background()
+
+	companyID := primitive.NewObjectID()
+	ownerID := primitive.NewObjectID()
+
+	compRepo := &mockCompanyRepository{
+		companies:  make(map[primitive.ObjectID]*models.Company),
+		workspaces: make(map[primitive.ObjectID]*models.CompanyWorkspace),
+	}
+	jobRepo := &mockJobOfferRepository{
+		offers: make(map[primitive.ObjectID]*models.JobOffer),
+	}
+
+	company := &models.Company{
+		ID:          companyID,
+		CompanyName: "Limit Test Corp",
+		OwnerID:     ownerID,
+		Members:     []models.CompanyMember{},
+		IsDeleted:   false,
+	}
+	_ = compRepo.Create(ctx, company)
+
+	// Workspace avec des limites très strictes
+	ws := &models.CompanyWorkspace{
+		CompanyID:    companyID,
+		MemberLimit:  2,
+		MemberCount:  1, // 1/2 membres actuellement
+		PYWLimit:     1,
+		PYWCount:     0, // 0/1 offres d'emploi publiées
+		StorageLimit: 1000, // 1000 octets max
+		StorageUsed:  500,  // 500 octets utilisés
+	}
+	_ = compRepo.UpdateWorkspace(ctx, ws)
+
+	companyUC := usecase.NewCompanyUseCase(compRepo)
+	jobOfferUC := usecase.NewJobOfferUseCase(jobRepo, companyUC)
+
+	// 1. Test d'ajout de membre dans la limite (devrait passer)
+	newMember1 := &models.CompanyMember{
+		UserID: primitive.NewObjectID(),
+	}
+	err := companyUC.AddCompanyMember(ctx, ownerID, companyID, newMember1)
+	if err != nil {
+		t.Fatalf("L'ajout du premier membre aurait dû réussir dans les limites : %v", err)
+	}
+
+	// 2. Test d'ajout de membre au-delà de la limite (devrait échouer)
+	newMember2 := &models.CompanyMember{
+		UserID: primitive.NewObjectID(),
+	}
+	err = companyUC.AddCompanyMember(ctx, ownerID, companyID, newMember2)
+	if err == nil {
+		t.Fatal("L'ajout d'un membre au-delà de la limite aurait dû échouer")
+	}
+
+	// 3. Test de publication d'offre d'emploi dans la limite (devrait passer)
+	offer1 := &models.JobOffer{
+		ID:        primitive.NewObjectID(),
+		CompanyID: companyID,
+		Title:     "Offre 1",
+	}
+	err = jobOfferUC.CreateJobOffer(ctx, ownerID, offer1)
+	if err != nil {
+		t.Fatalf("La publication de la première offre aurait dû réussir : %v", err)
+	}
+
+	// 4. Test de publication d'offre d'emploi au-delà de la limite (devrait échouer)
+	offer2 := &models.JobOffer{
+		ID:        primitive.NewObjectID(),
+		CompanyID: companyID,
+		Title:     "Offre 2",
+	}
+	err = jobOfferUC.CreateJobOffer(ctx, ownerID, offer2)
+	if err == nil {
+		t.Fatal("La publication d'une offre au-delà de la limite aurait dû échouer")
+	}
+
+	// 5. Test de limite de stockage
+	// 500 used + 400 upload = 900 <= 1000 (Succeeds)
+	allowed, err := companyUC.CheckStorageLimit(ctx, companyID, 400)
+	if err != nil || !allowed {
+		t.Fatalf("Le stockage à 900 octets aurait dû être accepté")
+	}
+
+	// 900 used + 200 upload = 1100 > 1000 (Fails)
+	allowed, err = companyUC.CheckStorageLimit(ctx, companyID, 200)
+	if err != nil || allowed {
+		t.Fatal("Le stockage à 1100 octets aurait dû être refusé")
 	}
 }
